@@ -1,0 +1,191 @@
+#include <Wire.h>
+#include <Adafruit_Sensor.h>
+#include <Adafruit_BMP085.h>
+#include <ESP8266WiFi.h>
+#include <ThingSpeak.h>
+
+// OLED
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+
+#define SCREEN_WIDTH 128
+#define SCREEN_HEIGHT 64
+
+Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, -1);
+Adafruit_BMP085 bmp;
+
+// MQ-135/MQ-136 pin
+int gasValue = 0;
+
+// BUZZER PIN
+#define BUZZER D5   // GPIO14 (PWM supported)
+
+// WiFi + ThingSpeak
+const char* ssid = "Lecture Hall 3";
+const char* password = "LH3-GF@SOE3322";
+
+unsigned long channelID = 3175814;
+const char* apiKey = "H536F7QUNBK005PN";
+
+WiFiClient client;
+
+void setup() {
+  Serial.begin(115200);
+  delay(500);
+
+  pinMode(BUZZER, OUTPUT);
+  analogWrite(BUZZER, 0);   // buzzer OFF
+
+  // OLED INIT
+  if (!display.begin(SSD1306_SWITCHCAPVCC, 0x3C)) {
+    Serial.println("OLED NOT FOUND!");
+    while (1);
+  }
+
+  display.clearDisplay();
+  display.setTextColor(SSD1306_WHITE);
+  display.setTextSize(1);
+  display.setCursor(5, 25);
+  display.println("RespAIre System Booting...");
+  display.display();
+  delay(1500);
+
+  // BMP180 INIT
+  Wire.begin(D2, D1);  // SDA = D2, SCL = D1
+  if (!bmp.begin()) {
+    Serial.println("BMP180 NOT FOUND!");
+    while (1);
+  }
+
+  // WiFi Connect
+  WiFi.begin(ssid, password);
+  Serial.print("Connecting to WiFi");
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(500);
+    Serial.print(".");
+  }
+  
+  Serial.println("\nWiFi Connected!");
+  ThingSpeak.begin(client);
+
+  display.clearDisplay();
+  display.setCursor(0, 0);
+  display.println("WiFi Connected");
+  display.println("RespAIre Active");
+  display.display();
+  delay(1000);
+}
+
+void loop() {
+
+  // MQ Gas Sensor
+  gasValue = analogRead(A0);
+
+  // BMP180 Sensor Data
+  float temperature = bmp.readTemperature();
+  float pressure = bmp.readPressure();
+  float altitude = bmp.readAltitude();
+
+  // Serial Monitor
+  Serial.print("MQ Value: "); Serial.println(gasValue);
+  Serial.print("Temp: "); Serial.print(temperature); Serial.println(" C");
+  Serial.print("Pressure: "); Serial.print(pressure); Serial.println(" Pa");
+  Serial.print("Altitude: "); Serial.print(altitude); Serial.println(" m");
+  Serial.println("-----------------------------");
+
+  // ----------------------------------------------------
+  //                ALERT CONDITIONS
+  // ----------------------------------------------------
+
+  bool gasAlert = (gasValue < 80 || gasValue > 120);
+  bool tempAlert = (temperature < 20 || temperature > 39);
+  bool pressureAlert = (pressure < 90000.0 || pressure > 105000.0);
+  bool altitudeAlert = (altitude < 600.0 || altitude > 700.0);
+
+  // ----------------------------------------------------
+  //       PRIORITY BASED DIFFERENT BUZZER SOUNDS
+  // ----------------------------------------------------
+
+  if (gasAlert) {
+    // GAS ALERT → Fast high beeps
+    analogWrite(BUZZER, 220);
+    delay(100);
+    analogWrite(BUZZER, 0);
+    delay(100);
+  }
+  else if (tempAlert) {
+    // TEMP ALERT → Slow long soft beeps
+    analogWrite(BUZZER, 180);
+    delay(400);
+    analogWrite(BUZZER, 0);
+    delay(400);
+  }
+  else if (pressureAlert) {
+    // PRESSURE ALERT → Very fast low-intensity beeps
+    analogWrite(BUZZER, 150);
+    delay(70);
+    analogWrite(BUZZER, 0);
+    delay(70);
+  }
+  else if (altitudeAlert) {
+    // ALTITUDE ALERT → Long continuous high beep
+    analogWrite(BUZZER, 200);
+    delay(600);
+    analogWrite(BUZZER, 0);
+    delay(200);
+  }
+  else {
+    // No alert → buzzer OFF
+    analogWrite(BUZZER, 0);
+  }
+
+  // ----------------------------------------------------
+  //                     OLED DISPLAY
+  // ----------------------------------------------------
+
+  display.clearDisplay();
+  display.setTextSize(1);
+  display.setCursor(0, 0);
+  display.println("RespAIre Monitor");
+
+  display.setCursor(0, 15);
+  display.print("Gas: ");
+  display.println(gasValue);
+
+  display.setCursor(0, 27);
+  display.print("Temp: ");
+  display.print(temperature);
+  display.println(" C");
+
+  display.setCursor(0, 39);
+  display.print("Pressure: ");
+  display.print(pressure / 100);
+  display.println(" hPa");
+
+  display.setCursor(0, 51);
+  display.print("Alt: ");
+  display.print(altitude);
+  display.println(" m");
+
+  display.display();
+
+  // ----------------------------------------------------
+  //                THINGSPEAK UPLOAD
+  // ----------------------------------------------------
+
+  ThingSpeak.setField(1, gasValue);
+  ThingSpeak.setField(2, temperature);
+  ThingSpeak.setField(3, pressure);
+  ThingSpeak.setField(4, altitude);
+
+  int result = ThingSpeak.writeFields(channelID, apiKey);
+
+  if (result == 200) {
+    Serial.println("Data sent successfully!");
+  } else {
+    Serial.print("ThingSpeak Error: ");
+    Serial.println(result);
+  }
+
+  delay(1000);  // small delay because buzzer already uses delays
+}

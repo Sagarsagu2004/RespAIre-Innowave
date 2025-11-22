@@ -1,0 +1,390 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>RespAIre - Dashboard with AI Anomaly Detection</title>
+
+<!-- Chart.js -->
+<script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+
+<style>
+  body { font-family: Arial, sans-serif; background: #E3F2FD; margin:0; text-align:center; }
+  header { background:#0D47A1; color:white; padding:18px 10px; }
+  h1 { margin:0; font-size:20px; }
+  .top-controls { display:flex; gap:10px; justify-content:center; align-items:center; padding:12px; flex-wrap:wrap; }
+  .card { background:white; width:260px; margin:12px; padding:14px; border-radius:12px; box-shadow:0 2px 8px rgba(0,0,0,0.12); display:inline-block; vertical-align:top; }
+  .value { font-size:26px; font-weight:700; color:#1E88E5; }
+  .grid { display:flex; flex-wrap:wrap; justify-content:center; gap:12px; padding:12px; }
+  .chart-container { width:90%; max-width:760px; margin:18px auto; background:white; padding:14px; border-radius:14px; box-shadow:0 2px 8px rgba(0,0,0,0.12); }
+  canvas { width:100% !important; height:320px !important; }
+  .alert-banner { display:none; background:#ff5252; color:white; padding:12px; border-radius:8px; margin:12px auto; width:90%; max-width:1000px; font-weight:700; }
+  .controls { display:flex; gap:8px; align-items:center; justify-content:center; margin-top:6px; flex-wrap:wrap; }
+  label { font-size:13px; margin-right:6px; }
+  input[type="number"]{ width:80px; padding:6px; border-radius:6px; border:1px solid #ccc;}
+  button { background:#1E88E5; color:white; border:none; padding:8px 12px; border-radius:8px; cursor:pointer; font-weight:600;}
+  button.secondary { background:#0D47A1; }
+  .anomaly-log { width:90%; max-width:1000px; margin:14px auto; text-align:left; background:white; padding:12px; border-radius:10px; box-shadow:0 2px 8px rgba(0,0,0,0.12); }
+  .anomaly-item { padding:8px 6px; border-bottom:1px solid #eee; }
+  .anomaly-item strong { color:#d32f2f; }
+  .small { font-size:13px; color:#444; }
+  .export-clear { display:flex; gap:10px; justify-content:flex-end; margin-top:8px; }
+  @media(max-width:760px){ .card{ width:90%; } }
+</style>
+</head>
+<body>
+
+<header>
+  <h1>RespAIre — Live Dashboard + AI Anomaly Detection</h1>
+</header>
+
+<div class="top-controls">
+  <div class="card">
+    MQ-136 Gas Value<br><span id="mq" class="value">—</span><div class="small">Field 1</div>
+  </div>
+  <div class="card">
+    Temperature (°C)<br><span id="temp" class="value">—</span><div class="small">Field 2</div>
+  </div>
+  <div class="card">
+    Pressure (Pa)<br><span id="pressure" class="value">—</span><div class="small">Field 3</div>
+  </div>
+  <div class="card">
+    Altitude (m)<br><span id="alt" class="value">—</span><div class="small">Field 4</div>
+  </div>
+</div>
+
+<div class="controls">
+  <label>Z-score threshold:</label>
+  <input id="zThreshold" type="number" step="0.1" value="3.0" min="0.5" />
+  <label>Jump % threshold:</label>
+  <input id="jumpThreshold" type="number" step="1" value="30" min="1" />
+  <label>Window size (samples):</label>
+  <input id="windowSize" type="number" value="20" min="5" />
+  <button id="applyBtn" class="secondary">Apply</button>
+  <button id="exportBtn">Export Anomalies CSV</button>
+  <button id="clearBtn">Clear Anomaly Log</button>
+</div>
+
+<div id="alertBanner" class="alert-banner"></div>
+
+<div class="grid">
+  <div class="chart-container">
+    <h3>MQ-136 Gas Graph</h3>
+    <canvas id="mqChart"></canvas>
+  </div>
+  <div class="chart-container">
+    <h3>Temperature Graph</h3>
+    <canvas id="tempChart"></canvas>
+  </div>
+  <div class="chart-container">
+    <h3>Pressure Graph</h3>
+    <canvas id="pressureChart"></canvas>
+  </div>
+  <div class="chart-container">
+    <h3>Altitude Graph</h3>
+    <canvas id="altChart"></canvas>
+  </div>
+</div>
+
+<div class="anomaly-log">
+  <div style="display:flex; align-items:center; justify-content:space-between;">
+    <h3 style="margin:0">Anomaly Log</h3>
+    <div class="small">Detected anomalies are stored in your browser (localStorage)</div>
+  </div>
+  <div id="anomalyList"></div>
+  <div class="export-clear">
+    <button id="exportBtn2">Export CSV</button>
+    <button id="clearBtn2" class="secondary">Clear</button>
+  </div>
+</div>
+
+<script>
+/* ============================
+   Configuration & Persistence
+   ============================ */
+const CHANNEL_URL = "https://api.thingspeak.com/channels/3175814/feeds.json?results=1";
+
+// Sensitivity/defaults — saved in localStorage so user picks persist
+const defaultConfig = {
+  zThreshold: 3.0,
+  jumpThresholdPercent: 30,
+  windowSize: 20
+};
+
+let config = JSON.parse(localStorage.getItem('ai_config')) || defaultConfig;
+document.getElementById('zThreshold').value = config.zThreshold;
+document.getElementById('jumpThreshold').value = config.jumpThresholdPercent;
+document.getElementById('windowSize').value = config.windowSize;
+
+function saveConfig() {
+  config.zThreshold = parseFloat(document.getElementById('zThreshold').value);
+  config.jumpThresholdPercent = parseFloat(document.getElementById('jumpThreshold').value);
+  config.windowSize = parseInt(document.getElementById('windowSize').value, 10);
+  localStorage.setItem('ai_config', JSON.stringify(config));
+}
+
+/* ============================
+   Data storage (localStorage)
+   ============================ */
+let labels = JSON.parse(localStorage.getItem("labels")) || [];
+let mqData = JSON.parse(localStorage.getItem("mqData")) || [];
+let tempData = JSON.parse(localStorage.getItem("tempData")) || [];
+let pressureData = JSON.parse(localStorage.getItem("pressureData")) || [];
+let altData = JSON.parse(localStorage.getItem("altData")) || [];
+let anomalyLog = JSON.parse(localStorage.getItem("anomalyLog")) || [];
+
+/* ============================
+   Simple stats helpers
+   ============================ */
+function mean(arr) {
+  if (!arr.length) return 0;
+  return arr.reduce((a,b)=>a+(Number(b)||0),0)/arr.length;
+}
+function std(arr) {
+  const m = mean(arr);
+  const variance = arr.reduce((s,v)=> s + Math.pow((Number(v)||0)-m,2), 0) / (arr.length || 1);
+  return Math.sqrt(variance);
+}
+function pctChange(oldv, newv){
+  oldv = Number(oldv)||0; newv = Number(newv)||0;
+  if (oldv === 0) return (newv === 0) ? 0 : 100;
+  return ((newv - oldv) / Math.abs(oldv)) * 100;
+}
+
+/* ============================
+   Chart setup
+   ============================ */
+function createChart(ctx, label, dataArray, color) {
+  return new Chart(ctx, {
+    type:'line',
+    data: { labels: labels, datasets: [{ label: label, data: dataArray, borderWidth:2, borderColor: color || 'blue', fill:false, tension:0.2 }] },
+    options: { animation:false, responsive:true, scales:{ x:{ display:true }, y:{ display:true } } }
+  });
+}
+const mqChart = createChart(document.getElementById('mqChart'), 'MQ-136', mqData, '#1565c0');
+const tempChart = createChart(document.getElementById('tempChart'), 'Temperature (°C)', tempData, '#2e7d32');
+const pressureChart = createChart(document.getElementById('pressureChart'), 'Pressure (Pa)', pressureData, '#f9a825');
+const altChart = createChart(document.getElementById('altChart'), 'Altitude (m)', altData, '#6a1b9a');
+
+/* ============================
+   UI helpers
+   ============================ */
+function updateDisplayValues(mq, temp, pressure, alt) {
+  document.getElementById('mq').innerText = mq ?? '—';
+  document.getElementById('temp').innerText = temp ?? '—';
+  document.getElementById('pressure').innerText = pressure ?? '—';
+  document.getElementById('alt').innerText = alt ?? '—';
+}
+function showAlert(text) {
+  const el = document.getElementById('alertBanner');
+  el.innerText = text;
+  el.style.display = 'block';
+  // flash for 8 seconds then hide
+  setTimeout(()=>{ el.style.display = 'none'; }, 8000);
+}
+function renderAnomalyList(){
+  const list = document.getElementById('anomalyList');
+  list.innerHTML = '';
+  if(!anomalyLog.length){ list.innerHTML = '<div class="small">No anomalies detected yet.</div>'; return; }
+  anomalyLog.slice().reverse().forEach(item=>{
+    const div = document.createElement('div');
+    div.className = 'anomaly-item';
+    div.innerHTML = `<div><strong>[${item.time}] ${item.sensor}</strong> — value: ${item.value} <span class="small">(${item.reason})</span></div>`;
+    list.appendChild(div);
+  });
+}
+
+/* ============================
+   Anomaly Detection Logic
+   ============================ */
+
+/*
+Algorithm:
+- For each sensor we maintain the recent values array (the whole saved array).
+- Compute rolling window of last N samples (config.windowSize).
+- Compute mean and std of that window.
+- z = (value - mean) / std  (if std is very small use alternative check)
+- If abs(z) >= zThreshold => anomaly.
+- Also check percent jump from previous value: if abs(pctChange) >= jumpThresholdPercent => anomaly.
+- If both checks indicate anomaly OR one strong check (e.g., z >> threshold) then record anomaly.
+*/
+
+function detectAnomalyFor(sensorName, allDataArray, newValue) {
+  const n = Math.max(3, config.windowSize || 20);
+  // get last window (exclude latest which is newValue)
+  const windowArr = allDataArray.slice(Math.max(0, allDataArray.length - n), allDataArray.length).map(v => Number(v)||0);
+  // fallback: if no window samples, not enough data
+  if (windowArr.length < 3) return null;
+
+  const m = mean(windowArr);
+  const s = std(windowArr);
+  const z = s === 0 ? 0 : (Number(newValue) - m) / s;
+  const prev = windowArr[windowArr.length-1];
+  const jump = pctChange(prev, newValue);
+
+  const reasons = [];
+  if (s > 0 && Math.abs(z) >= config.zThreshold) reasons.push(`z=${z.toFixed(2)} >= ${config.zThreshold}`);
+  // if std is extremely small (sensor stable) but value changed a lot, detect as jump
+  if (Math.abs(jump) >= config.jumpThresholdPercent) reasons.push(`jump=${jump.toFixed(1)}% >= ${config.jumpThresholdPercent}%`);
+
+  if (reasons.length) {
+    // combine reasons
+    return reasons.join(' & ');
+  }
+  return null;
+}
+
+/* ============================
+   Anomaly logging
+   ============================ */
+function logAnomaly(sensor, value, reason) {
+  const entry = { time: new Date().toLocaleString(), sensor, value: String(value), reason };
+  anomalyLog.push(entry);
+  // keep only latest 1000 entries to avoid unbounded localStorage growth
+  if (anomalyLog.length > 1000) anomalyLog.shift();
+  localStorage.setItem('anomalyLog', JSON.stringify(anomalyLog));
+  renderAnomalyList();
+  showAlert(`${sensor} anomaly: ${value} — ${reason}`);
+}
+
+/* ============================
+   Persist graph data & utilities
+   ============================ */
+function saveGraphData() {
+  localStorage.setItem("labels", JSON.stringify(labels));
+  localStorage.setItem("mqData", JSON.stringify(mqData));
+  localStorage.setItem("tempData", JSON.stringify(tempData));
+  localStorage.setItem("pressureData", JSON.stringify(pressureData));
+  localStorage.setItem("altData", JSON.stringify(altData));
+}
+function exportAnomaliesCSV() {
+  if(!anomalyLog.length) { alert('No anomalies to export'); return; }
+  const header = ['time','sensor','value','reason'];
+  const csv = [header.join(',')].concat(anomalyLog.map(r=>[r.time, r.sensor, `"${r.value}"`, `"${r.reason}"`].join(','))).join('\n');
+  const blob = new Blob([csv], { type:'text/csv' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url; a.download = 'anomalies.csv'; a.click();
+  URL.revokeObjectURL(url);
+}
+
+/* ============================
+   Fetch & update pipeline
+   ============================ */
+function updateFromThingSpeak() {
+  fetch(CHANNEL_URL)
+    .then(r => r.json())
+    .then(data => {
+      const feed = data.feeds && data.feeds[0];
+      if (!feed) return;
+
+      const mq = feed.field1 ?? null;
+      const temp = feed.field2 ?? null;
+      const pressure = feed.field3 ?? null;
+      const alt = feed.field4 ?? null;
+
+      // Update UI
+      updateDisplayValues(mq, temp, pressure, alt);
+
+      // Add labels & push to arrays
+      const tlabel = new Date().toLocaleTimeString();
+      labels.push(tlabel);
+      mqData.push(mq);
+      tempData.push(temp);
+      pressureData.push(pressure);
+      altData.push(alt);
+
+      // Keep arrays at reasonable size (e.g., 500 samples)
+      const MAXLEN = 1000;
+      function trim(arr){ while(arr.length > MAXLEN) arr.shift(); }
+
+      trim(labels); trim(mqData); trim(tempData); trim(pressureData); trim(altData);
+
+      // Anomaly detection for each sensor (if numeric)
+      try {
+        // MQ
+        if (mq !== null && mq !== undefined && mq !== "") {
+          const reason = detectAnomalyFor('MQ-136', mqData.slice(0, mqData.length-1), mq);
+          if (reason) logAnomaly('MQ-136', mq, reason);
+        }
+        // Temp
+        if (temp !== null && temp !== undefined && temp !== "") {
+          const reason = detectAnomalyFor('Temperature', tempData.slice(0, tempData.length-1), temp);
+          if (reason) logAnomaly('Temperature', temp, reason);
+        }
+        // Pressure
+        if (pressure !== null && pressure !== undefined && pressure !== "") {
+          const reason = detectAnomalyFor('Pressure', pressureData.slice(0, pressureData.length-1), pressure);
+          if (reason) logAnomaly('Pressure', pressure, reason);
+        }
+        // Altitude
+        if (alt !== null && alt !== undefined && alt !== "") {
+          const reason = detectAnomalyFor('Altitude', altData.slice(0, altData.length-1), alt);
+          if (reason) logAnomaly('Altitude', alt, reason);
+        }
+      } catch (e) {
+        console.error('Detection error', e);
+      }
+
+      // Save arrays locally and update charts
+      saveGraphData();
+      mqChart.update(); tempChart.update(); pressureChart.update(); altChart.update();
+    })
+    .catch(err => {
+      console.warn('Fetch error', err);
+    });
+}
+
+/* ============================
+   Init: render saved data & set timers
+   ============================ */
+(function init(){
+  // Load persisted arrays if present
+  document.getElementById('anomalyList'); renderAnomalyList();
+
+  // If we have saved labels/data, charts already use those arrays (we created charts earlier)
+  // So just update charts to reflect existing data
+  mqChart.update(); tempChart.update(); pressureChart.update(); altChart.update();
+
+  // First fetch
+  updateFromThingSpeak();
+
+  // Poll every 15 seconds
+  setInterval(updateFromThingSpeak, 15000);
+})();
+
+/* ============================
+   UI Event bindings
+   ============================ */
+document.getElementById('applyBtn').addEventListener('click', ()=>{
+  saveConfig();
+  alert('Configuration applied.');
+});
+document.getElementById('exportBtn').addEventListener('click', exportAnomaliesCSV);
+document.getElementById('exportBtn2').addEventListener('click', exportAnomaliesCSV);
+document.getElementById('clearBtn').addEventListener('click', ()=>{
+  if(confirm('Clear anomaly log?')){ anomalyLog = []; localStorage.removeItem('anomalyLog'); renderAnomalyList(); }
+});
+document.getElementById('clearBtn2').addEventListener('click', ()=>{
+  if(confirm('Clear anomaly log?')){ anomalyLog = []; localStorage.removeItem('anomalyLog'); renderAnomalyList(); }
+});
+
+/* ============================
+   Extra: keyboard shortcut to test anomaly (for debugging)
+   Press "A" to inject a high MQ sample to test alerts
+   ============================ */
+document.addEventListener('keydown', (e)=>{
+  if(e.key === 'A' || e.key === 'a'){
+    // simulate spike
+    const spike = (Number(mqData[mqData.length-1]||0) || 100) * 2;
+    labels.push(new Date().toLocaleTimeString());
+    mqData.push(spike);
+    saveGraphData();
+    mqChart.update();
+    const reason = detectAnomalyFor('MQ-136', mqData.slice(0,mqData.length-1), spike);
+    if(reason) logAnomaly('MQ-136', spike, reason);
+  }
+});
+</script>
+
+</body>
+</html>
